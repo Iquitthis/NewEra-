@@ -1273,6 +1273,9 @@ local CONSEC_ID = 10466974800
 local SHOVE_RANGE = 8
 local CONSEC_RANGE = 6
 local CONSEC_LOOKAHEAD = 0.15
+local CONSEC_START_RANGE = 16
+local CONSEC_START_AIM = 0.5
+local CONSEC_DROP = 20
 local SHOVE_WINDOW = 0.25
 local CONSEC_MAX = 1.5
 
@@ -1293,8 +1296,10 @@ end
 ---@param record table
 ---@param item table
 ---@param now number
+---@param start boolean? The frame the animation was seen: a consecutive that is aimed at us and near enough is blocked
+---at once, since block takes about half our ping to reach the server and the first punch lands soon after the lunge.
 ---@return boolean
-local function consecCheck(record, item, now)
+local function consecCheck(record, item, now, start)
 	if item.up then
 		return true
 	end
@@ -1306,18 +1311,20 @@ local function consecCheck(record, item, now)
 
 	local root = record.root
 	local distance, ahead = closing(root, myPos)
-	if ahead > CONSEC_RANGE then
+	local aim = aimDot(root, myPos)
+	local early = start and distance <= CONSEC_START_RANGE and aim >= CONSEC_START_AIM
+	if not early and ahead > CONSEC_RANGE then
 		SideLog.skip(record, "consec", string.format("%.1f studs, range is %d", distance, CONSEC_RANGE))
 		return false
 	end
 
-	local aim = aimDot(root, myPos)
 	if aim < 0 then
 		SideLog.skip(record, "consec", string.format("%.1f studs but facing away (aim %.2f)", distance, aim))
 		return false
 	end
 
 	item.up = true
+	item.upAt = now
 	record.consecOwner = record.consecOwner or {}
 	SideLog.begin(record, "consec", item.seenAt, now, string.format("d%.1f aim %.2f", distance, aim))
 	Block.hold(record.consecOwner, 0.1, now)
@@ -1348,7 +1355,7 @@ function Moves.onTrack(record, track)
 	if not shove then
 		local item = { track = track, endAt = now + CONSEC_MAX, seenAt = now }
 		Moves.consec[record] = item
-		consecCheck(record, item, now)
+		consecCheck(record, item, now, true)
 		return
 	end
 
@@ -1406,7 +1413,15 @@ function Moves.step(now)
 				SideLog.skip(record, "consec", "never came inside the range while the animation played")
 			end
 		elseif consecCheck(record, item, now) then
-			Block.keep(record.consecOwner, 0.1, now)
+			local myPos = getSelf()
+			if myPos and now - item.upAt > 0.3 and (record.root.Position - myPos).Magnitude > CONSEC_DROP then
+				-- Blocked early and the enemy is nowhere near after all: let go, and watch for it coming in.
+				item.up = false
+				SideLog.endBlock(record, "consec", now)
+				Block.cut(record.consecOwner, now, true)
+			else
+				Block.keep(record.consecOwner, 0.1, now)
+			end
 		end
 	end
 end
