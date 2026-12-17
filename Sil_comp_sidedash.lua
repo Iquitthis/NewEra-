@@ -108,7 +108,7 @@ local Settings = {
 	autoBlock = false,
 	interruptM1 = false,
 	shoveM1 = false,
-	shoveDelay = 50,
+	shoveDelay = 0,
 	consecBlock = false,
 	autoM1 = false,
 	keyAutoBlock = "None",
@@ -144,7 +144,7 @@ local RANGES = {
 	closeDelay = { 0, 300 },
 	farRange = { 10, 60 },
 	farDelay = { 0, 300 },
-	shoveDelay = { 50, 100 },
+	shoveDelay = { 0, 100 },
 	loopV2JumpHeight = { 10, 100 },
 	loopV2Delay = { 0, 10 },
 	loopV2Flick = { 0, 10 },
@@ -1378,9 +1378,22 @@ function Moves.onTrack(record, track)
 		return
 	end
 
+	-- A block that is up is let go of now, so the release is ahead of the click and not beside it.
+	local blocking = Block.holding
+	if blocking then
+		Block.holding = false
+		Block.pausedUntil = now + M1_RESUME
+		send(RELEASE)
+	end
+
 	local due = now + Settings.shoveDelay / 1000
-	SideLog.begin(record, "shove", now, now, string.format("d%.1f aim %.2f delay %dms", distance, aim, Settings.shoveDelay))
+	SideLog.begin(record, "shove", now, now, string.format(
+		"d%.1f aim %.2f delay %dms%s", distance, aim, Settings.shoveDelay, blocking and " block was up" or ""
+	))
 	Moves.shoves[record] = { track = track, dueAt = due, expiresAt = due + SHOVE_WINDOW }
+	if due <= now then
+		Moves.step(now)
+	end
 end
 
 ---One frame: send the shove M1s that are due, put block up for a consecutive as soon as it is in range and keep it up
@@ -2524,7 +2537,7 @@ function Gui.build()
 
 	local shove = Gui.panel(combat, "Shove M1", 2)
 	Gui.toggle(shove, "Shove M1", "M1 an enemy's shove, even while you block", "shoveM1")
-	Gui.slider(shove, "M1 delay", "Wait before the M1", "shoveDelay", 50, 100, 10, milliseconds)
+	Gui.slider(shove, "M1 delay", "Wait before the M1, 0 is the same frame", "shoveDelay", 0, 100, 10, milliseconds)
 
 	local consec = Gui.panel(combat, "Consecutive Block", 2)
 	Gui.toggle(consec, "Consecutive Block", "Block the moment a consecutive punches comes at you", "consecBlock")
@@ -3263,7 +3276,7 @@ local function initialize()
 	-- Before the physics step too, so a dash is seen the frame it starts and not the one after.
 	connect(runService.PreSimulation, function()
 		SilComp.guard("side dash", SideDash.step, os.clock(), getSelf())
-		if next(Moves.consec) ~= nil then
+		if next(Moves.shoves) ~= nil or next(Moves.consec) ~= nil then
 			SilComp.guard("moves", Moves.step, os.clock())
 		end
 	end)
