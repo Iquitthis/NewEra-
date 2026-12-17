@@ -107,6 +107,9 @@ local M1 = { nextAt = 0 }
 local Settings = {
 	autoBlock = false,
 	interruptM1 = false,
+	shoveM1 = false,
+	shoveDelay = 50,
+	consecBlock = false,
 	autoM1 = false,
 	keyAutoBlock = "None",
 	sideM1 = false,
@@ -140,6 +143,7 @@ local RANGES = {
 	closeDelay = { 0, 300 },
 	farRange = { 10, 60 },
 	farDelay = { 0, 300 },
+	shoveDelay = { 50, 100 },
 	loopV2JumpHeight = { 10, 100 },
 	loopV2Delay = { 0, 10 },
 	loopV2Flick = { 0, 10 },
@@ -696,9 +700,6 @@ end
 local SIDE_IDS = {
 	[10480793962] = true,
 	[10480796021] = true,
-	-- Seen in the timing log beside speed jumps that no listed dash explained.
-	[7815618175] = true,
-	[7807831448] = true,
 }
 
 -- A dash is answered while its animation is this young (wider close up), the same enemy once per dash, and a far
@@ -909,7 +910,7 @@ local function answerSide(record)
 		return true, false
 	end
 
-	local sent, retry = Answer.m1(record, SIDE_HOLD, true)
+	local sent, retry = Answer.m1(record, SIDE_HOLD)
 	return sent or not retry, sent
 end
 
@@ -1032,65 +1033,6 @@ function SideDash.onMarker(record)
 	end
 end
 
----Whether the enemy's speed across the ground has just leapt sideways: a side dash, whatever its animation.
----@param record table
----@param myPos Vector3
----@param now number
----@return boolean
-local function burstSideways(record, myPos, now)
-	local root, humanoid = record.root, record.humanoid
-
-	-- Looked at before and after the physics step: the second look has nothing new, and would only blur the history.
-	if record.motionFrame and now - record.motionFrame < 0.004 then
-		return false
-	end
-
-	record.motionFrame = now
-
-	if record.lastHealth and humanoid.Health < record.lastHealth then
-		record.hurtAt = now
-	end
-
-	record.lastHealth = humanoid.Health
-
-	-- The velocity the physics reports, or the one measured between frames when it reports none.
-	local velocity = root.AssemblyLinearVelocity * FLAT
-	if velocity.Magnitude < 1 and record.motionPos and now > record.motionAt then
-		velocity = (root.Position - record.motionPos) * FLAT / (now - record.motionAt)
-	end
-
-	record.motionPos, record.motionAt = root.Position, now
-
-	local previous = record.planar or velocity
-	local older = record.planarOlder or previous
-	record.planarOlder, record.planar = previous, velocity
-
-	local close = (root.Position - myPos).Magnitude <= (Settings.closeMode and Settings.closeRange or 0) + SIDE_CLOSE_SLACK
-	local speed = close and SIDE_CLOSE_SPEED or SIDE_BURST_SPEED
-	local leap = close and SIDE_CLOSE_JUMP or SIDE_BURST_JUMP
-	if velocity.Magnitude < speed or now - (record.hurtAt or 0) <= SIDE_HURT_QUIET then
-		return false
-	end
-
-	if math.max((velocity - previous).Magnitude, (velocity - older).Magnitude) < leap then
-		return false
-	end
-
-	local state = humanoid:GetState()
-	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.FallingDown or state == Enum.HumanoidStateType.PlatformStanding then
-		return false
-	end
-
-	-- Being launched, frozen or ragdolled is speed, not a dash.
-	if record.model:FindFirstChild("Ragdoll") or hasChild(record.model, IGNORE_ENEMY) then
-		return false
-	end
-
-	local look = root.CFrame.LookVector * FLAT
-	local along = look.Magnitude >= 0.1 and look.Unit:Dot(velocity.Unit) or 0
-	return math.abs(along) < SIDE_SIDEWAYS
-end
-
 ---One frame of side dash M1: every enemy in reach is watched for the movement of a dash, the side dash tracks seen
 ---so far are kept in sight until they are answered, and close enemies are checked for a track the event missed.
 ---@param now number
@@ -1139,20 +1081,6 @@ function SideDash.step(now, myPos)
 							SideDash.onTrack(record, track)
 						end
 					end
-				end
-
-				if burstSideways(record, myPos, now) then
-					-- A dash the animation did not announce: say which animations the enemy is playing, in case the ids differ.
-					if Settings.sideLog and not playingSideDash(record) then
-						local ids = {}
-						for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
-							table.insert(ids, tostring(animationId(track)))
-						end
-
-						SideLog.add("speed jump, animations playing: " .. (#ids > 0 and table.concat(ids, ", ") or "none"))
-					end
-
-					startSide(record, myPos, now, nil, nil, "movement")
 				end
 			else
 				record.planar, record.planarOlder, record.motionPos = nil, nil, nil
@@ -1251,12 +1179,93 @@ local function onMarker(record, instance)
 	end
 end
 
+-- Shove M1 and Consecutive Block. Both are read off the enemy's animation, at a fixed range.
+local Moves = { shoves = {}, consec = {} }
+local SHOVE_ID = 10471336737
+local CONSEC_ID = 10466974800
+local SHOVE_RANGE = 8
+local CONSEC_RANGE = 6
+local SHOVE_WINDOW = 0.25
+local CONSEC_MAX = 1.5
+
+---An enemy played an animation: a shove is answered with an M1 after the delay, a consecutive is blocked at once.
+---@param record table
+---@param track AnimationTrack
+function Moves.onTrack(record, track)
+	local id = animationId(track)
+	if id ~= SHOVE_ID and id ~= CONSEC_ID then
+		return
+	end
+
+	local shove = id == SHOVE_ID
+	local enabled = shove and Settings.shoveM1 or (not shove and Settings.consecBlock)
+	if not enabled or not record.ready or not record.alive then
+		return
+	end
+
+	if isrbxactive and not isrbxactive() then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos or not answerable(record) then
+		return
+	end
+
+	local root = record.root
+	if (root.Position - myPos).Magnitude > (shove and SHOVE_RANGE or CONSEC_RANGE) or aimDot(root, myPos) < SIDE_AIM_DOT then
+		return
+	end
+
+	local now = os.clock()
+	if shove then
+		local due = now + Settings.shoveDelay / 1000
+		Moves.shoves[record] = { track = track, dueAt = due, expiresAt = due + SHOVE_WINDOW }
+	else
+		record.consecOwner = record.consecOwner or {}
+		Moves.consec[record] = { track = track, endAt = now + CONSEC_MAX }
+		Block.hold(record.consecOwner, 0.1, now)
+	end
+end
+
+---One frame: send the shove M1s that are due, keep block up while a consecutive plays.
+---@param now number
+function Moves.step(now)
+	for record, item in pairs(Moves.shoves) do
+		if not record.alive or now >= item.expiresAt or not Settings.shoveM1 or not item.track.IsPlaying then
+			Moves.shoves[record] = nil
+		elseif now >= item.dueAt then
+			if answerable(record) then
+				local sent, retry = Answer.m1(record, M1_HOLD)
+				if sent or not retry then
+					Moves.shoves[record] = nil
+				end
+			else
+				Moves.shoves[record] = nil
+			end
+		end
+	end
+
+	for record, item in pairs(Moves.consec) do
+		if not record.alive or now >= item.endAt or not Settings.consecBlock or not item.track.IsPlaying then
+			Moves.consec[record] = nil
+			Block.cut(record.consecOwner, now, true)
+		else
+			Block.keep(record.consecOwner, 0.1, now)
+		end
+	end
+end
+
 ---Everything Auto Block does in one frame.
 ---@param now number
 ---@param myPos Vector3?
 function AutoBlock.step(now, myPos)
 	if next(AutoBlock.afters) ~= nil then
 		SilComp.guard("m1 after block", stepAfters, now)
+	end
+
+	if next(Moves.shoves) ~= nil or next(Moves.consec) ~= nil then
+		SilComp.guard("moves", Moves.step, now)
 	end
 
 	SilComp.guard("face", Face.step, now)
@@ -1285,6 +1294,11 @@ function AutoBlock.release(record, now)
 		Block.cut(record.pulseOwner, now, true)
 	end
 
+	if record.consecOwner then
+		Block.cut(record.consecOwner, now, true)
+	end
+
+	Moves.shoves[record], Moves.consec[record] = nil, nil
 	AutoBlock.afters[record] = nil
 end
 
@@ -1449,6 +1463,7 @@ function Enemies.setup(model, record)
 		record.source = source
 		local connection = source.AnimationPlayed:Connect(function(track)
 			SilComp.guard("animation", SideDash.onTrack, record, track)
+			SilComp.guard("moves", Moves.onTrack, record, track)
 		end)
 		table.insert(record.connections, connection)
 		return connection
@@ -2326,6 +2341,13 @@ function Gui.build()
 	local milliseconds = function(value)
 		return value .. " ms"
 	end
+
+	local shove = Gui.panel(combat, "Shove M1", 2)
+	Gui.toggle(shove, "Shove M1", "M1 an enemy's shove, even while you block", "shoveM1")
+	Gui.slider(shove, "M1 delay", "Wait before the M1", "shoveDelay", 50, 100, 10, milliseconds)
+
+	local consec = Gui.panel(combat, "Consecutive Block", 1)
+	Gui.toggle(consec, "Consecutive Block", "Block the moment a consecutive punches comes at you", "consecBlock")
 
 	local side = Gui.panel(combat, "Side Dash M1", 1)
 	Gui.toggle(side, "Side Dash M1", "M1 a side dash the moment it starts, close or far", "sideM1")
