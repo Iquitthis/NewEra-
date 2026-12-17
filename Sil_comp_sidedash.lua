@@ -7,7 +7,7 @@ end
 local SilComp = {}
 
 -- Constants.
-local VERSION = "1.4.0"
+local VERSION = "1.4.1"
 local CONFIG_FOLDER = "silcomp"
 local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
 
@@ -708,6 +708,96 @@ local SIDE_CLOSE_RETRY = 0.4
 local SIDE_TRACK_LIFE = 0.6
 local SIDE_HOLD = 0.04
 
+-- The timing log: one line per answered dash, kept for the Timings tab.
+local SideLog = { lines = {}, active = {} }
+
+---Add a line to the log.
+---@param line string
+function SideLog.add(line)
+	table.insert(SideLog.lines, line)
+	if #SideLog.lines > 300 then
+		table.remove(SideLog.lines, 1)
+	end
+
+	print("[sil comp] " .. line)
+	if SideLog.onChange then
+		SideLog.onChange()
+	end
+end
+
+---Start a trace for a dash that is about to be answered.
+---@param record table
+---@param now number
+---@param seenAt number
+---@param zone string
+---@param via string
+---@param distance number
+---@param age number?
+function SideLog.begin(record, now, seenAt, zone, via, distance, age)
+	if not Settings.sideLog then
+		record.trace = nil
+		return
+	end
+
+	record.trace = { startAt = now, seenAt = seenAt, zone = zone, via = via, distance = distance, age = age }
+end
+
+---The M1 for a traced dash has gone out.
+---@param record table
+---@param now number
+function SideLog.sent(record, now)
+	local trace = record.trace
+	if not trace or trace.sentAt then
+		return
+	end
+
+	trace.sentAt = now
+	trace.health = record.humanoid.Health
+	table.insert(SideLog.active, record)
+end
+
+---Write a finished trace.
+---@param record table
+---@param landed number? Seconds from the send to the hit, nil when it never showed.
+local function finishTrace(record, landed)
+	local trace = record.trace
+	record.trace = nil
+	local ok, ping = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	SideLog.add(string.format(
+		"%s  %s/%s  d%.1f  age %s | decide %.0fms | send %.0fms | hit %s | ping %.0fms",
+		os.date("%H:%M:%S"),
+		trace.zone,
+		trace.via,
+		trace.distance,
+		trace.age and string.format("%.0fms", trace.age * 1000) or "n/a",
+		(trace.startAt - trace.seenAt) * 1000,
+		(trace.sentAt - trace.startAt) * 1000,
+		landed and string.format("%.0fms", landed * 1000) or "none",
+		ok and type(ping) == "number" and ping or 0
+	))
+end
+
+---Watch the traced enemies for the hit: their health dropping or a ragdoll showing.
+---@param now number
+function SideLog.step(now)
+	for index = #SideLog.active, 1, -1 do
+		local record = SideLog.active[index]
+		local trace = record.trace
+		if not trace then
+			table.remove(SideLog.active, index)
+		elseif not record.alive or record.humanoid.Health < trace.health or record.model:FindFirstChild("Ragdoll") then
+			table.remove(SideLog.active, index)
+			finishTrace(record, now - trace.sentAt)
+		elseif now - trace.sentAt > 1 then
+			table.remove(SideLog.active, index)
+			finishTrace(record, nil)
+		end
+	end
+end
+
 local SideDash = { pending = {} }
 
 ---The id of an animation track, or nil.
@@ -788,13 +878,14 @@ end
 ---through a block.
 ---@param record table
 ---@return boolean done False when only the M1 gap turned it down, so it is worth another try.
+---@return boolean sent
 local function answerSide(record)
 	if not Settings.sideM1 or not record.alive or not answerable(record) then
-		return true
+		return true, false
 	end
 
 	local sent, retry = Answer.m1(record, SIDE_HOLD, true)
-	return sent or not retry
+	return sent or not retry, sent
 end
 
 ---A side dash has just begun. Answered on this very frame, or when its delay is up. Returns whether the dash is dealt
@@ -835,29 +926,20 @@ local function startSide(record, myPos, now, age, track, via)
 	end
 
 	record.sideAt = now
+	SideLog.begin(record, now, (track and record.sideTracks[track]) or now, zone, via, distance, age)
 	local retry = zone == "close" and SIDE_CLOSE_RETRY or SIDE_RETRY
-	local done = true
 	if delay <= 0 then
-		done = answerSide(record)
+		local done, sent = answerSide(record)
+		if sent then
+			SideLog.sent(record, os.clock())
+		end
+
 		if not done then
 			-- The gap after an earlier M1 turned it down: try again every frame while the dash is young.
 			table.insert(SideDash.pending, { record = record, track = track, dueAt = now, expiresAt = now + retry })
 		end
 	else
 		table.insert(SideDash.pending, { record = record, track = track, dueAt = now + delay, expiresAt = now + delay + retry })
-	end
-
-	if Settings.sideLog then
-		print(string.format(
-			"[sil comp] side dash %s via %s | dist %.1f | anim age %s | delay %.0f ms | %s in %.2f ms",
-			zone,
-			via,
-			distance,
-			age and string.format("%.0f ms", age * 1000) or "n/a",
-			delay * 1000,
-			delay > 0 and "queued" or (done and "M1 sent" or "gap, retrying"),
-			(os.clock() - now) * 1000
-		))
 	end
 
 	return true
@@ -872,8 +954,15 @@ local function stepPending(now)
 		local item = pending[index]
 		if now > item.expiresAt or not item.record.alive or not Settings.sideM1 or (item.track and not item.track.IsPlaying) then
 			table.remove(pending, index)
-		elseif now >= item.dueAt and answerSide(item.record) then
-			table.remove(pending, index)
+		elseif now >= item.dueAt then
+			local done, sent = answerSide(item.record)
+			if sent then
+				SideLog.sent(item.record, os.clock())
+			end
+
+			if done then
+				table.remove(pending, index)
+			end
 		end
 	end
 end
@@ -982,6 +1071,10 @@ end
 ---@param now number
 ---@param myPos Vector3?
 function SideDash.step(now, myPos)
+	if #SideLog.active > 0 then
+		SideLog.step(now)
+	end
+
 	if not Settings.sideM1 then
 		if #SideDash.pending > 0 then
 			table.clear(SideDash.pending)
@@ -1031,7 +1124,7 @@ function SideDash.step(now, myPos)
 							table.insert(ids, tostring(animationId(track)))
 						end
 
-						print("[sil comp] speed jump, animations playing: " .. (#ids > 0 and table.concat(ids, ", ") or "none"))
+						SideLog.add("speed jump, animations playing: " .. (#ids > 0 and table.concat(ids, ", ") or "none"))
 					end
 
 					startSide(record, myPos, now, nil, nil, "movement")
@@ -2213,7 +2306,6 @@ function Gui.build()
 	local side = Gui.panel(combat, "Side Dash M1", 1)
 	Gui.toggle(side, "Side Dash M1", "M1 a side dash the moment it starts, close or far", "sideM1")
 	Gui.keybind(side, "Toggle key", nil, "keySideM1")
-	Gui.toggle(side, "Log timings", "Print one line per answered dash to the console", "sideLog")
 
 	local close = Gui.panel(combat, "Side Dash M1: close", 2)
 	Gui.toggle(close, "Close mode", "Any side dash this near is answered, aimed or not", "closeMode")
@@ -2229,6 +2321,70 @@ function Gui.build()
 	local tenths = function(value)
 		return string.format("%.1f s", value / 10)
 	end
+
+	-- Timings: the side dash log, nothing else.
+	local timings = Gui.addTab("Timings", true)
+	local logBody = Gui.panel(timings, "Side Dash log", 1)
+	Gui.toggle(logBody, "Log side dash timings", "One line per side dash: decide, send, hit and ping", "sideLog")
+
+	local redrawLog = function() end
+	Gui.buttons(logBody, {
+		{ "Copy", function()
+			if #SideLog.lines == 0 then
+				Gui.notify("Nothing to copy")
+			elseif setclipboard then
+				setclipboard(table.concat(SideLog.lines, "\n"))
+				Gui.notify("Copied " .. #SideLog.lines .. " lines")
+			else
+				Gui.notify("No clipboard here")
+			end
+		end },
+		{ "Clear", function()
+			table.clear(SideLog.lines)
+			redrawLog()
+			Gui.notify("Log cleared")
+		end },
+	})
+
+	local viewRow = create("Frame", { Size = UDim2.new(1, 0, 0, 190), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(logBody) }, logBody)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), PaddingBottom = UDim.new(0, 6) }, viewRow)
+	local logBox = create("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = COLORS.line,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, viewRow)
+	corner(logBox, 6)
+	outline(logBox, COLORS.line, 1)
+	local logText = label(logBox, {
+		Position = UDim2.fromOffset(8, 6),
+		Size = UDim2.new(1, -16, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Font = Enum.Font.Code,
+		TextSize = 11,
+	})
+
+	redrawLog = function()
+		if #SideLog.lines == 0 then
+			logText.Text = "No timings yet. Turn the log on and side dash an enemy."
+			logText.TextColor3 = COLORS.dim
+			return
+		end
+
+		logText.Text = table.concat(SideLog.lines, "\n")
+		logText.TextColor3 = COLORS.text
+		task.defer(function()
+			logBox.CanvasPosition = Vector2.new(0, logBox.AbsoluteCanvasSize.Y)
+		end)
+	end
+
+	SideLog.onChange = redrawLog
+	redrawLog()
 
 	local compTab = Gui.addTab("Loop Dash")
 	local loopV2 = Gui.panel(compTab, "Loop Dash V2", 1)
