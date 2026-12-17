@@ -115,6 +115,7 @@ local Settings = {
 	sideM1 = false,
 	keySideM1 = "None",
 	sideLog = false,
+	logSkips = false,
 	closeMode = true,
 	closeRange = 12,
 	closeDelay = 0,
@@ -658,37 +659,39 @@ end
 
 -- One way an M1 goes out at an enemy. Interrupt M1, the M1 after a block, a shove, a side dash and a backdash cancel all
 -- come through here, so none of them can answer the same enemy twice, and each is turned down the same way.
+local SideLog = { lines = {}, active = {} }
 local Answer = {}
 
 ---Send an M1 at an enemy. Returns whether it went out, and whether it is worth trying again
 ---on the next frame: only the gap after an earlier M1 is.
 ---@param record table
 ---@param hold number
----@param turn boolean? Start turning toward the enemy as the click goes out.
+---@param feature string Which feature is answering, for the log.
 ---@return boolean sent, boolean retry
-function Answer.m1(record, hold, turn)
+function Answer.m1(record, hold, feature)
 	if isrbxactive and not isrbxactive() then
+		SideLog.skip(record, feature, "Roblox is not the window in front")
 		return false, false
 	end
 
 	local now = os.clock()
 	if record.answeredAt and now - record.answeredAt < ANSWER_COOLDOWN then
+		SideLog.skip(record, feature, string.format("this enemy was answered %.0fms ago", (now - record.answeredAt) * 1000))
 		return false, false
 	end
 
 	if not record.alive or not canM1(record) then
+		SideLog.skip(record, feature, "an M1 cannot land on this enemy right now (their or your state)")
 		return false, false
 	end
 
 	if not sendM1(hold) then
+		local wait = M1.nextAt - now
+		SideLog.skip(record, feature, wait > 0 and string.format("M1 gap, %.0fms left", wait * 1000) or "cannot click (knocked down or no remote)")
 		return false, M1.nextAt > now
 	end
 
-	if turn then
-		Face.start(record.root, FACE_FOR, now)
-		Face.step(now)
-	end
-
+	SideLog.sent(record, feature, now)
 	record.answeredAt = now
 	AutoBlock.afters[record] = nil
 	return true, false
@@ -734,8 +737,12 @@ local SIDE_CLOSE_RETRY = 0.4
 local SIDE_TRACK_LIFE = 0.6
 local SIDE_HOLD = 0.04
 
--- The timing log: one line per answered dash, kept for the Timings tab.
-local SideLog = { lines = {}, active = {} }
+-- The timing log, kept for the Timings tab. Every feature writes to it: one line per answer, with when it was seen, when
+-- it was decided, when it went out and what came of it, and with Log skipped answers on, a line for each time a
+-- feature saw its trigger and did nothing, with the reason.
+local FEATURE_NAMES = {
+	side = "side dash", after = "m1 after", interrupt = "interrupt", shove = "shove", block = "auto block", consec = "consec block",
+}
 
 ---Add a line to the log.
 ---@param line string
@@ -751,75 +758,143 @@ function SideLog.add(line)
 	end
 end
 
----Start a trace for a dash that is about to be answered.
+---Our ping in milliseconds, or 0.
+---@return number
+local function pingMs()
+	local ok, ping = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	return ok and type(ping) == "number" and ping or 0
+end
+
+---Start a trace for a feature answering an enemy.
 ---@param record table
----@param now number
----@param seenAt number
----@param zone string
----@param via string
----@param distance number
----@param age number?
-function SideLog.begin(record, now, seenAt, zone, via, distance, age)
+---@param feature string
+---@param seenAt number When the trigger was first seen.
+---@param now number When the answer was decided.
+---@param detail string
+function SideLog.begin(record, feature, seenAt, now, detail)
 	if not Settings.sideLog then
-		record.trace = nil
 		return
 	end
 
-	record.trace = { startAt = now, seenAt = seenAt, zone = zone, via = via, distance = distance, age = age }
+	record.traces = record.traces or {}
+	record.traces[feature] = { feature = feature, record = record, seenAt = seenAt, startAt = now, detail = detail }
 end
 
----The M1 for a traced dash has gone out.
+---The M1 for a traced answer has gone out.
 ---@param record table
+---@param feature string
 ---@param now number
-function SideLog.sent(record, now)
-	local trace = record.trace
+function SideLog.sent(record, feature, now)
+	local trace = record.traces and record.traces[feature]
 	if not trace or trace.sentAt then
 		return
 	end
 
 	trace.sentAt = now
+	trace.kind = "m1"
 	trace.health = record.humanoid.Health
-	table.insert(SideLog.active, record)
+	trace.ragdolled = record.model:FindFirstChild("Ragdoll") ~= nil
+	table.insert(SideLog.active, trace)
+end
+
+---A block for a traced answer has been put up. It is judged by whether we are hurt before it is over.
+---@param record table
+---@param feature string
+---@param now number
+---@param window number How long to watch for a hit.
+function SideLog.blocked(record, feature, now, window)
+	local trace = record.traces and record.traces[feature]
+	if not trace or trace.sentAt then
+		return
+	end
+
+	local humanoid = selfHumanoid()
+	trace.sentAt = now
+	trace.kind = "block"
+	trace.pressed = Block.holding
+	trace.myHealth = humanoid and humanoid.Health or 0
+	trace.expires = now + window
+	table.insert(SideLog.active, trace)
+end
+
+---The block for a traced answer is no longer needed: watch a short moment more, then close the line.
+---@param record table
+---@param feature string
+---@param now number
+function SideLog.endBlock(record, feature, now)
+	local trace = record.traces and record.traces[feature]
+	if trace and trace.kind == "block" and not trace.endedAt then
+		trace.endedAt = now
+		trace.expires = math.min(trace.expires, now + 0.25)
+	end
+end
+
+---Say why a feature did not answer. The same reason for the same enemy is said once in a while, not every frame.
+---@param record table
+---@param feature string
+---@param reason string
+function SideLog.skip(record, feature, reason)
+	if not Settings.sideLog or not Settings.logSkips then
+		return
+	end
+
+	local now = os.clock()
+	record.skipAt = record.skipAt or {}
+	local key = feature .. reason
+	if record.skipAt[key] and now - record.skipAt[key] < 0.75 then
+		return
+	end
+
+	record.skipAt[key] = now
+	SideLog.add(string.format("%s  %-11s skipped: %s", os.date("%H:%M:%S"), FEATURE_NAMES[feature] or feature, reason))
 end
 
 ---Write a finished trace.
----@param record table
----@param landed number? Seconds from the send to the hit, nil when it never showed.
-local function finishTrace(record, landed)
-	local trace = record.trace
-	record.trace = nil
-	local ok, ping = pcall(function()
-		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
-	end)
-
-	SideLog.add(string.format(
-		"%s  %s/%s  d%.1f  age %s | decide %.0fms | send %.0fms | hit %s | ping %.0fms",
+---@param trace table
+---@param result string
+local function finishTrace(trace, result)
+	local text = string.format(
+		"%s  %-11s %s | decide %.0fms | %s %.0fms | %s | ping %.0fms",
 		os.date("%H:%M:%S"),
-		trace.zone,
-		trace.via,
-		trace.distance,
-		trace.age and string.format("%.0fms", trace.age * 1000) or "n/a",
+		FEATURE_NAMES[trace.feature] or trace.feature,
+		trace.detail,
 		(trace.startAt - trace.seenAt) * 1000,
+		trace.kind == "block" and (trace.pressed and "block up" or "block NOT UP") or "send",
 		(trace.sentAt - trace.startAt) * 1000,
-		landed and string.format("%.0fms", landed * 1000) or "none",
-		ok and type(ping) == "number" and ping or 0
-	))
+		result,
+		pingMs()
+	)
+
+	SideLog.add(text)
 end
 
----Watch the traced enemies for the hit: their health dropping or a ragdoll showing.
+---Watch the traces for what came of them: an enemy hurt or ragdolled after an M1, us hurt or not during a block.
 ---@param now number
 function SideLog.step(now)
 	for index = #SideLog.active, 1, -1 do
-		local record = SideLog.active[index]
-		local trace = record.trace
-		if not trace then
-			table.remove(SideLog.active, index)
-		elseif not record.alive or record.humanoid.Health < trace.health or record.model:FindFirstChild("Ragdoll") then
-			table.remove(SideLog.active, index)
-			finishTrace(record, now - trace.sentAt)
-		elseif now - trace.sentAt > 1 then
-			table.remove(SideLog.active, index)
-			finishTrace(record, nil)
+		local trace = SideLog.active[index]
+		if trace.kind == "block" then
+			local humanoid = selfHumanoid()
+			if humanoid and humanoid.Health < trace.myHealth then
+				table.remove(SideLog.active, index)
+				finishTrace(trace, string.format("HIT THROUGH after %.0fms", (now - trace.sentAt) * 1000))
+			elseif now >= trace.expires then
+				table.remove(SideLog.active, index)
+				finishTrace(trace, string.format("held %.0fms, not hurt", ((trace.endedAt or now) - trace.sentAt) * 1000))
+			end
+		else
+			local record = trace.record
+			local ragdolled = not trace.ragdolled and record.model:FindFirstChild("Ragdoll") ~= nil
+			if not record.alive or record.humanoid.Health < trace.health or ragdolled then
+				table.remove(SideLog.active, index)
+				finishTrace(trace, string.format("hit %.0fms", (now - trace.sentAt) * 1000))
+			elseif now - trace.sentAt > 1 then
+				table.remove(SideLog.active, index)
+				finishTrace(trace, "hit none")
+			end
 		end
 	end
 end
@@ -910,7 +985,7 @@ local function answerSide(record)
 		return true, false
 	end
 
-	local sent, retry = Answer.m1(record, SIDE_HOLD)
+	local sent, retry = Answer.m1(record, SIDE_HOLD, "side")
 	return sent or not retry, sent
 end
 
@@ -935,31 +1010,33 @@ local function startSide(record, myPos, now, age, track, via)
 	local distance = dashDistance(record.root, myPos)
 	local delay, zone = pickZone(distance)
 	if not zone then
+		SideLog.skip(record, "side", string.format("dash at %.1f studs is outside the ranges", distance))
 		return false
 	end
 
 	-- Close up the window is wider, and the dash is taken from any side, aimed or not.
 	if age and age > (zone == "close" and SIDE_CLOSE_WINDOW or SIDE_START_WINDOW) then
+		SideLog.skip(record, "side", string.format("dash seen %.0fms into its animation, too old", age * 1000))
 		return true
 	end
 
 	if zone == "far" and (aimDot(record.root, myPos) < SIDE_AIM_DOT or movingAway(record.root, myPos)) then
+		SideLog.skip(record, "side", string.format("far dash at %.1f studs is not aimed at us or is moving away", distance))
 		return false
 	end
 
 	if not answerable(record) then
+		SideLog.skip(record, "side", "cannot answer now (your state or theirs)")
 		return false
 	end
 
 	record.sideAt = now
-	SideLog.begin(record, now, (track and record.sideTracks[track]) or now, zone, via, distance, age)
+	SideLog.begin(record, "side", (track and record.sideTracks[track]) or now, now, string.format(
+		"%s/%s d%.1f age %s", zone, via, distance, age and string.format("%.0fms", age * 1000) or "n/a"
+	))
 	local retry = zone == "close" and SIDE_CLOSE_RETRY or SIDE_RETRY
 	if delay <= 0 then
 		local done, sent = answerSide(record)
-		if sent then
-			SideLog.sent(record, os.clock())
-		end
-
 		if not done then
 			-- The gap after an earlier M1 turned it down: try again every frame while the dash is young.
 			table.insert(SideDash.pending, { record = record, track = track, dueAt = now, expiresAt = now + retry })
@@ -982,10 +1059,6 @@ local function stepPending(now)
 			table.remove(pending, index)
 		elseif now >= item.dueAt then
 			local done, sent = answerSide(item.record)
-			if sent then
-				SideLog.sent(item.record, os.clock())
-			end
-
 			if done then
 				table.remove(pending, index)
 			end
@@ -1119,6 +1192,8 @@ local function queueAfter(record, at)
 
 	local item = AutoBlock.afters[record]
 	if not item then
+		local now = os.clock()
+		SideLog.begin(record, "after", now, now, string.format("block ends in %.0fms", (at - now) * 1000))
 		AutoBlock.afters[record] = { at = at, expiresAt = at + AFTER_WINDOW }
 	elseif at > item.at then
 		-- A longer report of the same swing moves the M1 back with the block.
@@ -1133,7 +1208,7 @@ local function stepAfters(now)
 		if not record.alive or now >= item.expiresAt or not Settings.autoBlock or not Settings.autoM1 then
 			AutoBlock.afters[record] = nil
 		elseif now >= item.at then
-			local sent, retry = Answer.m1(record, M1_HOLD)
+			local sent, retry = Answer.m1(record, M1_HOLD, "after")
 			if sent or not retry then
 				AutoBlock.afters[record] = nil
 			end
@@ -1161,8 +1236,10 @@ local function onMarker(record, instance)
 		return
 	end
 
+	local feature = kind == "INTERRUPT" and "interrupt" or "block"
 	local myPos = getSelf()
 	if not myPos or not answerable(record) then
+		SideLog.skip(record, feature, instance.Name .. ": cannot answer now (your state or theirs)")
 		return
 	end
 
@@ -1171,24 +1248,84 @@ local function onMarker(record, instance)
 	local distance = (root.Position - myPos).Magnitude
 	if kind == "INTERRUPT" then
 		if distance <= CHASE_RANGE then
-			Answer.m1(record, M1_HOLD)
+			SideLog.begin(record, feature, now, now, string.format("%s d%.1f", instance.Name, distance))
+			Answer.m1(record, M1_HOLD, feature)
+		else
+			SideLog.skip(record, feature, string.format("%s at %.1f studs is out of range", instance.Name, distance))
 		end
 	elseif distance <= BLOCK_RANGE or (distance <= CHASE_RANGE and movingToward(root, myPos)) then
+		SideLog.begin(record, feature, now, now, string.format("d%.1f %s", distance, distance <= BLOCK_RANGE and "near" or "chasing"))
 		pulse(record, BLOCK_HOLD, now)
+		SideLog.blocked(record, feature, os.clock(), BLOCK_HOLD + 0.3)
 		queueAfter(record, now + BLOCK_HOLD)
+	else
+		SideLog.skip(record, feature, string.format("M1 at %.1f studs, not close or coming at us", distance))
 	end
 end
 
--- Shove M1 and Consecutive Block. Both are read off the enemy's animation, at a fixed range.
+-- Shove M1 and Consecutive Block. Both are read off the enemy's animation, at a fixed range. A shove is judged when its
+-- animation starts. A consecutive is watched for as long as its animation plays: the enemy may start it from further
+-- off and cover the gap while punching, so block goes up the frame it is, or is about to be, inside the range, whether
+-- we or they are the ones moving.
 local Moves = { shoves = {}, consec = {} }
 local SHOVE_ID = 10471336737
 local CONSEC_ID = 10466974800
 local SHOVE_RANGE = 8
 local CONSEC_RANGE = 6
+local CONSEC_LOOKAHEAD = 0.15
 local SHOVE_WINDOW = 0.25
 local CONSEC_MAX = 1.5
 
----An enemy played an animation: a shove is answered with an M1 after the delay, a consecutive is blocked at once.
+---How far apart we and an enemy are now, and a moment from now at the speeds both move.
+---@param root BasePart
+---@param myPos Vector3
+---@return number now, number ahead
+local function closing(root, myPos)
+	local character = localPlayer.Character
+	local mine = character and character:FindFirstChild("HumanoidRootPart")
+	local mySpeed = mine and mine.AssemblyLinearVelocity * FLAT or Vector3.zero
+	local now = (root.Position - myPos).Magnitude
+	local ahead = (root.Position + root.AssemblyLinearVelocity * FLAT * CONSEC_LOOKAHEAD - (myPos + mySpeed * CONSEC_LOOKAHEAD)).Magnitude
+	return now, math.min(now, ahead)
+end
+
+---Put block up for a consecutive that is inside the range, or about to be. Returns whether it is up.
+---@param record table
+---@param item table
+---@param now number
+---@return boolean
+local function consecCheck(record, item, now)
+	if item.up then
+		return true
+	end
+
+	local myPos = getSelf()
+	if not myPos or not answerable(record) then
+		return false
+	end
+
+	local root = record.root
+	local distance, ahead = closing(root, myPos)
+	if ahead > CONSEC_RANGE then
+		SideLog.skip(record, "consec", string.format("%.1f studs, range is %d", distance, CONSEC_RANGE))
+		return false
+	end
+
+	local aim = aimDot(root, myPos)
+	if aim < 0 then
+		SideLog.skip(record, "consec", string.format("%.1f studs but facing away (aim %.2f)", distance, aim))
+		return false
+	end
+
+	item.up = true
+	record.consecOwner = record.consecOwner or {}
+	SideLog.begin(record, "consec", item.seenAt, now, string.format("d%.1f aim %.2f", distance, aim))
+	Block.hold(record.consecOwner, 0.1, now)
+	SideLog.blocked(record, "consec", os.clock(), CONSEC_MAX + 0.25)
+	return true
+end
+
+---An enemy played an animation: a shove is answered with an M1 after the delay, a consecutive is watched for.
 ---@param record table
 ---@param track AnimationTrack
 function Moves.onTrack(record, track)
@@ -1207,36 +1344,49 @@ function Moves.onTrack(record, track)
 		return
 	end
 
+	local now = os.clock()
+	if not shove then
+		local item = { track = track, endAt = now + CONSEC_MAX, seenAt = now }
+		Moves.consec[record] = item
+		consecCheck(record, item, now)
+		return
+	end
+
 	local myPos = getSelf()
 	if not myPos or not answerable(record) then
+		SideLog.skip(record, "shove", "cannot answer now (your state or theirs)")
 		return
 	end
 
 	local root = record.root
-	if (root.Position - myPos).Magnitude > (shove and SHOVE_RANGE or CONSEC_RANGE) or aimDot(root, myPos) < SIDE_AIM_DOT then
+	local distance = (root.Position - myPos).Magnitude
+	local aim = aimDot(root, myPos)
+	if distance > SHOVE_RANGE then
+		SideLog.skip(record, "shove", string.format("%.1f studs, range is %d", distance, SHOVE_RANGE))
 		return
 	end
 
-	local now = os.clock()
-	if shove then
-		local due = now + Settings.shoveDelay / 1000
-		Moves.shoves[record] = { track = track, dueAt = due, expiresAt = due + SHOVE_WINDOW }
-	else
-		record.consecOwner = record.consecOwner or {}
-		Moves.consec[record] = { track = track, endAt = now + CONSEC_MAX }
-		Block.hold(record.consecOwner, 0.1, now)
+	if aim < SIDE_AIM_DOT then
+		SideLog.skip(record, "shove", string.format("%.1f studs but not facing us (aim %.2f)", distance, aim))
+		return
 	end
+
+	local due = now + Settings.shoveDelay / 1000
+	SideLog.begin(record, "shove", now, now, string.format("d%.1f aim %.2f delay %dms", distance, aim, Settings.shoveDelay))
+	Moves.shoves[record] = { track = track, dueAt = due, expiresAt = due + SHOVE_WINDOW }
 end
 
----One frame: send the shove M1s that are due, keep block up while a consecutive plays.
+---One frame: send the shove M1s that are due, put block up for a consecutive as soon as it is in range and keep it up
+---while the animation plays.
 ---@param now number
 function Moves.step(now)
 	for record, item in pairs(Moves.shoves) do
 		if not record.alive or now >= item.expiresAt or not Settings.shoveM1 or not item.track.IsPlaying then
+			SideLog.skip(record, "shove", "no M1 went out before the shove window ended")
 			Moves.shoves[record] = nil
 		elseif now >= item.dueAt then
 			if answerable(record) then
-				local sent, retry = Answer.m1(record, M1_HOLD)
+				local sent, retry = Answer.m1(record, M1_HOLD, "shove")
 				if sent or not retry then
 					Moves.shoves[record] = nil
 				end
@@ -1249,8 +1399,13 @@ function Moves.step(now)
 	for record, item in pairs(Moves.consec) do
 		if not record.alive or now >= item.endAt or not Settings.consecBlock or not item.track.IsPlaying then
 			Moves.consec[record] = nil
-			Block.cut(record.consecOwner, now, true)
-		else
+			if item.up then
+				SideLog.endBlock(record, "consec", now)
+				Block.cut(record.consecOwner, now, true)
+			else
+				SideLog.skip(record, "consec", "never came inside the range while the animation played")
+			end
+		elseif consecCheck(record, item, now) then
 			Block.keep(record.consecOwner, 0.1, now)
 		end
 	end
@@ -2342,26 +2497,22 @@ function Gui.build()
 		return value .. " ms"
 	end
 
+	local side = Gui.panel(combat, "Side Dash M1", 1)
+	Gui.toggle(side, "Side Dash M1", "M1 a side dash the moment it starts, close or far", "sideM1")
+	Gui.keybind(side, "Toggle key", nil, "keySideM1")
+	Gui.toggle(side, "Close mode", "Any side dash this near is answered, aimed or not", "closeMode")
+	Gui.slider(side, "Close range", "How near counts as close", "closeRange", 3, 40, 1, studs)
+	Gui.slider(side, "Close delay", "Wait before the M1, 0 is the same frame", "closeDelay", 0, 300, 10, milliseconds)
+	Gui.toggle(side, "Far mode", "A side dash aimed your way from further off", "farMode")
+	Gui.slider(side, "Far range", "How far off a dash is answered", "farRange", 10, 60, 1, studs)
+	Gui.slider(side, "Far delay", "Wait before the M1, 0 is the same frame", "farDelay", 0, 300, 10, milliseconds)
+
 	local shove = Gui.panel(combat, "Shove M1", 2)
 	Gui.toggle(shove, "Shove M1", "M1 an enemy's shove, even while you block", "shoveM1")
 	Gui.slider(shove, "M1 delay", "Wait before the M1", "shoveDelay", 50, 100, 10, milliseconds)
 
-	local consec = Gui.panel(combat, "Consecutive Block", 1)
+	local consec = Gui.panel(combat, "Consecutive Block", 2)
 	Gui.toggle(consec, "Consecutive Block", "Block the moment a consecutive punches comes at you", "consecBlock")
-
-	local side = Gui.panel(combat, "Side Dash M1", 1)
-	Gui.toggle(side, "Side Dash M1", "M1 a side dash the moment it starts, close or far", "sideM1")
-	Gui.keybind(side, "Toggle key", nil, "keySideM1")
-
-	local close = Gui.panel(combat, "Side Dash M1: close", 2)
-	Gui.toggle(close, "Close mode", "Any side dash this near is answered, aimed or not", "closeMode")
-	Gui.slider(close, "Close range", "How near counts as close", "closeRange", 3, 40, 1, studs)
-	Gui.slider(close, "Close delay", "Wait before the M1, 0 is the same frame", "closeDelay", 0, 300, 10, milliseconds)
-
-	local far = Gui.panel(combat, "Side Dash M1: far", 2)
-	Gui.toggle(far, "Far mode", "A side dash aimed your way from further off", "farMode")
-	Gui.slider(far, "Far range", "How far off a dash is answered", "farRange", 10, 60, 1, studs)
-	Gui.slider(far, "Far delay", "Wait before the M1, 0 is the same frame", "farDelay", 0, 300, 10, milliseconds)
 
 	-- Comp.
 	local tenths = function(value)
@@ -2370,8 +2521,9 @@ function Gui.build()
 
 	-- Timings: the side dash log, nothing else.
 	local timings = Gui.addTab("Timings", true)
-	local logBody = Gui.panel(timings, "Side Dash log", 1)
-	Gui.toggle(logBody, "Log side dash timings", "One line per side dash: decide, send, hit and ping", "sideLog")
+	local logBody = Gui.panel(timings, "Timings log", 1)
+	Gui.toggle(logBody, "Log timings", "One line per answer of every feature: decide, send, result and ping", "sideLog")
+	Gui.toggle(logBody, "Log skipped answers", "Also say why a feature saw its trigger and did nothing", "logSkips")
 
 	local redrawLog = function() end
 	Gui.buttons(logBody, {
@@ -2417,7 +2569,7 @@ function Gui.build()
 
 	redrawLog = function()
 		if #SideLog.lines == 0 then
-			logText.Text = "No timings yet. Turn the log on and side dash an enemy."
+			logText.Text = "No timings yet. Turn the log on and fight."
 			logText.TextColor3 = COLORS.dim
 			return
 		end
@@ -3096,6 +3248,9 @@ local function initialize()
 	-- Before the physics step too, so a dash is seen the frame it starts and not the one after.
 	connect(runService.PreSimulation, function()
 		SilComp.guard("side dash", SideDash.step, os.clock(), getSelf())
+		if next(Moves.consec) ~= nil then
+			SilComp.guard("moves", Moves.step, os.clock())
+		end
 	end)
 	connect(runService.Heartbeat, function()
 		local now = os.clock()
