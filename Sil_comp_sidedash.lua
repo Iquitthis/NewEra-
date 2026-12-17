@@ -7,7 +7,7 @@ end
 local SilComp = {}
 
 -- Constants.
-local VERSION = "1.4.1"
+local VERSION = "1.4.5"
 local CONFIG_FOLDER = "silcomp"
 local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
 
@@ -40,9 +40,16 @@ local M1_GAP = 0.12
 local M1_HOLD = 0.06
 local M1_RESUME = 0.26
 
--- An M1 after a block is tried this long, and an enemy is faced this long for it.
+-- An M1 after a block is tried this long. A side dash M1 turns toward its enemy for this long, easing in and never
+-- faster than FACE_RATE radians a second: the turn is done in about three frames, far inside the swing's wind-up,
+-- and still reads as a flick and not a snap. It aims FACE_LEAD seconds ahead of a moving enemy, at most FACE_LEAD_CAP
+-- studs.
 local AFTER_WINDOW = 0.45
-local FACE_FOR = 0.15
+local FACE_FOR = 0.3
+local FACE_RATE = math.rad(2600)
+local FACE_EASE = 70
+local FACE_LEAD = 0.1
+local FACE_LEAD_CAP = 3
 
 -- What the game puts into a fighter's character, by name, while the fighter does something.
 local function setOf(names)
@@ -599,6 +606,7 @@ end
 function Face.stop()
 	Face.target = nil
 	Face.untilAt = 0
+	Face.lastAt = nil
 	if Face.restore then
 		Face.restore = false
 		local humanoid = selfHumanoid()
@@ -608,7 +616,7 @@ function Face.stop()
 	end
 end
 
----Turn toward the enemy this frame.
+---Turn toward the enemy this frame: a share of the remaining turn, never more than FACE_RATE allows.
 ---@param now number
 function Face.step(now)
 	local target = Face.target
@@ -623,24 +631,38 @@ function Face.step(now)
 		return
 	end
 
-	local position = target.Position
-	local aim = Vector3.new(position.X, root.Position.Y, position.Z)
-	if (aim - root.Position).Magnitude > 0.1 then
-		root.CFrame = CFrame.new(root.Position, aim)
+	local dt = math.clamp(now - (Face.lastAt or now - 1 / 60), 1 / 240, 1 / 20)
+	Face.lastAt = now
+
+	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+	local ahead = target.AssemblyLinearVelocity * Vector3.new(1, 0, 1) * FACE_LEAD
+	if ahead.Magnitude > FACE_LEAD_CAP then
+		ahead = ahead.Unit * FACE_LEAD_CAP
 	end
+
+	local aim = (target.Position + ahead - root.Position) * Vector3.new(1, 0, 1)
+	if look.Magnitude < 0.01 or aim.Magnitude < 0.1 then
+		return
+	end
+
+	look, aim = look.Unit, aim.Unit
+	local delta = math.atan2(look:Cross(aim).Y, look:Dot(aim))
+	local reach = FACE_RATE * dt
+	local turn = math.clamp(delta * (1 - math.exp(-FACE_EASE * dt)), -reach, reach)
+	root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, turn, 0) * root.CFrame.Rotation
 end
 
 -- One way an M1 goes out at an enemy. Interrupt M1, the M1 after a block, a shove, a side dash and a backdash cancel all
 -- come through here, so none of them can answer the same enemy twice, and each is turned down the same way.
 local Answer = {}
 
----Send an M1 at an enemy, turning toward it first. Returns whether it went out, and whether it is worth trying again
+---Send an M1 at an enemy. Returns whether it went out, and whether it is worth trying again
 ---on the next frame: only the gap after an earlier M1 is.
 ---@param record table
 ---@param hold number
----@param snap boolean? Turn all the way toward the enemy on this very frame, before the click.
+---@param turn boolean? Start turning toward the enemy as the click goes out.
 ---@return boolean sent, boolean retry
-function Answer.m1(record, hold, snap)
+function Answer.m1(record, hold, turn)
 	if isrbxactive and not isrbxactive() then
 		return false, false
 	end
@@ -654,13 +676,13 @@ function Answer.m1(record, hold, snap)
 		return false, false
 	end
 
-	Face.start(record.root, FACE_FOR, now)
-	if snap then
-		Face.step(now)
-	end
-
 	if not sendM1(hold) then
 		return false, M1.nextAt > now
+	end
+
+	if turn then
+		Face.start(record.root, FACE_FOR, now)
+		Face.step(now)
 	end
 
 	record.answeredAt = now
@@ -674,6 +696,9 @@ end
 local SIDE_IDS = {
 	[10480793962] = true,
 	[10480796021] = true,
+	-- Seen in the timing log beside speed jumps that no listed dash explained.
+	[7815618175] = true,
+	[7807831448] = true,
 }
 
 -- A dash is answered while its animation is this young (wider close up), the same enemy once per dash, and a far
@@ -874,8 +899,8 @@ local function playingSideDash(record)
 	return false
 end
 
----Turn to the dasher and click on the same frame. sendM1 lets go of block in the same call, so the click goes out
----through a block.
+---Click at the dasher on the same frame and start turning to it. sendM1 lets go of block in the same call, so the click
+---goes out through a block.
 ---@param record table
 ---@return boolean done False when only the M1 gap turned it down, so it is worth another try.
 ---@return boolean sent
@@ -1154,7 +1179,6 @@ local function pulse(record, seconds, now)
 	-- A marker and an animation can report one swing: the shorter must not cut the longer off.
 	seconds = math.max(seconds, (Block.holds[record.pulseOwner] or now) - now)
 	Block.hold(record.pulseOwner, seconds, now, seconds)
-	Face.start(record.root, seconds, now)
 end
 
 ---Plan an M1 for after a block. It is only ever planned, and only ever sent, while M1 after block is on.
